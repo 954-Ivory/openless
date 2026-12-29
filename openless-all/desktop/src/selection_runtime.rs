@@ -69,6 +69,10 @@ impl SelectionPlatformBridge for NativeSelectionPlatformBridge {
         ),
         BackendError,
     > {
+        #[cfg(windows)]
+        let started = std::time::Instant::now();
+        #[cfg(windows)]
+        crate::selection::trace_selection("capture", started);
         let target = crate::selection::capture_selection_insertion_target();
         if !crate::selection::selection_insertion_target_is_captured(&target)
             || !crate::selection::capture_is_current(&target)
@@ -106,6 +110,8 @@ impl SelectionPlatformBridge for NativeSelectionPlatformBridge {
                 ))
             }
         };
+        #[cfg(windows)]
+        crate::selection::trace_selection("captured", started);
         Ok((openless_core::SelectionCapture { text, source_app }, target))
     }
 
@@ -139,7 +145,11 @@ impl SelectionPlatformBridge for NativeSelectionPlatformBridge {
                 || crate::selection::verified_caret(target),
             ));
         }
+        #[cfg(windows)]
+        let started = std::time::Instant::now();
         let validation = crate::selection::validate_selection_insertion_target(target, source_text);
+        #[cfg(windows)]
+        crate::selection::trace_selection(validation.error_code().unwrap_or("validated"), started);
         if validation.error_code().is_some() {
             return crate::selection::selection_result_fallback(target, replacement_text);
         }
@@ -395,7 +405,11 @@ impl openless_core::SelectionRuntimeAdapter for NativeSelectionRuntime {
                         "selection session cancelled",
                     ));
                 }
+                #[cfg(windows)]
+                let started = std::time::Instant::now();
                 bridge.protect_original(&target, &text)?;
+                #[cfg(windows)]
+                crate::selection::trace_selection("protected", started);
                 let revision = *target.original_clipboard.lock();
                 Ok(revision)
             })
@@ -430,12 +444,24 @@ impl openless_core::SelectionRuntimeAdapter for NativeSelectionRuntime {
                         "selection session cancelled",
                     ));
                 }
-                bridge.apply(
+                #[cfg(windows)]
+                let started = std::time::Instant::now();
+                let result = bridge.apply(
                     &target.target,
                     &source_text,
                     &replacement_text,
                     target.preview,
-                )
+                );
+                #[cfg(windows)]
+                crate::selection::trace_selection(match &result {
+                    Ok(InsertOutcome::Inserted) => "complete",
+                    Ok(InsertOutcome::PasteSent) => "dispatched",
+                    Ok(InsertOutcome::CopiedFallback) => "copy-only",
+                    Err(e) if e.code == BackendErrorCode::OutcomeUnknown => "unconfirmed",
+                    Err(e) if e.message == "selectionResultInHistory" => "history-only",
+                    Err(_) => "apply-failed",
+                }, started);
+                result
             })
             .await
             .map_err(|error| BackendError::new(BackendErrorCode::Platform, error.to_string()))?

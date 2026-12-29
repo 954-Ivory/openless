@@ -123,10 +123,32 @@ pub(crate) fn focused_input_position() -> Option<(u64, u64)> {
 }
 
 fn focused_uia_position() -> Option<(u64, u64)> {
+    uia_selection_position(None)
+}
+
+// Verify the exact selection and its offsets on one UIA element. Do not write
+// the entire value of a Chromium contenteditable through ValuePattern.
+pub(crate) fn uia_selection_position(expected: Option<(&[i32], &str)>) -> Option<(u64, u64)> {
     with_voice_edit_uia(|uia| unsafe {
+        let unavailable = |_| "inputTargetUnavailable".to_string();
         let element = uia
             .GetFocusedElement()
             .map_err(|_| "inputTargetUnavailable".to_string())?;
+        if let Some((identity, _)) = expected {
+            if element.CurrentIsPassword().map_err(unavailable)?.as_bool()
+                || !allowed_process(&element).map_err(unavailable)?
+                || runtime_id(&element).map_err(unavailable)? != identity
+            {
+                return Err("selectionPolishTargetChanged".into());
+            }
+            if let Ok(value) = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+                if value.CurrentIsReadOnly().map_err(unavailable)?.as_bool() {
+                    return Err("selectionPolishTargetUnavailable".into());
+                }
+            } else if element.CurrentControlType().map_err(unavailable)? != UIA_EditControlTypeId {
+                return Err("selectionPolishTargetUnavailable".into());
+            }
+        }
         let pattern = element
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             .map_err(|_| "inputTargetUnavailable".to_string())?;
@@ -157,6 +179,14 @@ fn focused_uia_position() -> Option<(u64, u64)> {
         };
         let start = offset(TextPatternRangeEndpoint_Start)?;
         let end = offset(TextPatternRangeEndpoint_End)?;
+        if let Some((_, original)) = expected {
+            if end <= start || selection.GetText(-1).map_err(unavailable)?.to_string() != original
+                || !uia.CompareElements(&element, &uia.GetFocusedElement().map_err(unavailable)?)
+                    .map_err(unavailable)?.as_bool()
+            {
+                return Err("selectionPolishSelectionChanged".into());
+            }
+        }
         Ok((
             start,
             end.checked_sub(start).ok_or("inputTargetUnavailable")?,

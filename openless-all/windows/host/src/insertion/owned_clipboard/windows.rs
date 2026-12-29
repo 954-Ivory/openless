@@ -18,18 +18,78 @@ extern "system" {
 struct Clipboard;
 struct Owner(Handle);
 impl Drop for Owner { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
-thread_local! { static OWNER: std::cell::RefCell<Option<Owner>> = const { std::cell::RefCell::new(None) }; }
+// Windows can synchronously notify the previous owner when another app clears
+// the clipboard. A Tokio worker can be parked or waiting on that very app.
+// Only the message thread owns the HWND. It never takes the delivery lock.
+static OWNER: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
 fn owner() -> Result<Handle, String> {
-    OWNER.with(|owner| {
-        let mut owner = owner.borrow_mut();
-        if owner.is_none() {
-            let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
-            let window = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, -3isize as Handle, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
-            if window.is_null() { return Err("clipboard owner window unavailable".into()); }
-            *owner = Some(Owner(window));
+    let mut slot = OWNER.lock().map_err(|_| "clipboard owner unavailable")?;
+    if let Some(hwnd) = *slot {
+        return Ok(hwnd as Handle);
+    }
+    let (ready, receiver) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("clipboard-owner".into())
+        .spawn(move || run_owner(ready))
+        .map_err(|_| "clipboard owner thread unavailable")?;
+    let hwnd = receiver
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .map_err(|_| "clipboard owner window unavailable")?;
+    *slot = Some(hwnd);
+    Ok(hwnd as Handle)
+}
+
+fn run_owner(ready: std::sync::mpsc::SyncSender<usize>) {
+    use ::windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG};
+    let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+    let window = unsafe {
+        CreateWindowExW(
+            0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, -3isize as Handle,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    if window.is_null() {
+        return;
+    }
+    let _owner = Owner(window);
+    if ready.send(window as usize).is_err() {
+        return;
+    }
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            DispatchMessageW(&msg);
         }
-        Ok(owner.as_ref().unwrap().0)
+    }
+    if let Ok(mut slot) = OWNER.lock() {
+        *slot = None;
+    }
+}
+
+#[test]
+fn clipboard_owner_responds_while_requesting_worker_is_parked() {
+    use ::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_BLOCK, WM_DESTROYCLIPBOARD, WM_NULL,
+    };
+    // Probe only our own message-only window, without opening the clipboard.
+    let hwnd = owner().unwrap() as usize;
+    std::thread::spawn(move || {
+        for message in [WM_NULL, WM_DESTROYCLIPBOARD] {
+            let start = std::time::Instant::now();
+            let result = unsafe {
+                SendMessageTimeoutW(
+                    HWND(hwnd as Handle), message, WPARAM(0), LPARAM(0), SMTO_BLOCK, 300, None,
+                )
+            };
+            eprintln!("owner message {message:#x} elapsed {:?}", start.elapsed());
+            assert_ne!(result.0, 0);
+        }
+        assert_eq!(owner().unwrap() as usize, hwnd);
     })
+    .join()
+    .unwrap();
 }
 impl Clipboard {
     fn open() -> Result<Self, String> {
