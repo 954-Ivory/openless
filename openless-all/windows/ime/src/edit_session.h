@@ -5,8 +5,23 @@
 #include <memory>
 #include <string>
 #include <windows.h>
+#include <wrl/client.h>
+
+// A multiline finish uses two TSF edits on the same thread and target.
+struct OpenLessMultilineFinish {
+  Microsoft::WRL::ComPtr<ITfThreadMgr> manager;
+  Microsoft::WRL::ComPtr<ITfContext> context;
+  HWND target = nullptr;
+  LONG start = -1;
+  std::wstring original;
+  std::wstring pending;
+  bool cancelled = false;
+
+  bool IsFocused(ITfContext *current) const;
+};
 
 struct OpenLessAsyncEditState {
+  std::shared_ptr<OpenLessMultilineFinish> multiline;
   bool cancelled = false;
   bool started = false;
   bool completed = false;
@@ -25,6 +40,7 @@ struct OpenLessCompositionState {
   std::wstring terminated_text;
   bool terminated_text_captured = false;
   std::wstring original_text;
+  std::wstring last_preview;
   bool original_text_captured = false;
   uint32_t owner_token = 0;
   uint32_t owner_process_id = 0;
@@ -60,6 +76,8 @@ private:
   HRESULT UpdateComposition(TfEditCookie edit_cookie);
   HRESULT FinishComposition(TfEditCookie edit_cookie);
   HRESULT CancelComposition(TfEditCookie edit_cookie);
+  HRESULT PrepareMultiline(TfEditCookie edit_cookie, OpenLessMultilineFinish &finish);
+  HRESULT CommitRestored(TfEditCookie edit_cookie, const OpenLessMultilineFinish &finish);
   HRESULT GetSelectionRange(TfEditCookie edit_cookie, ITfRange **range);
 
   LONG ref_count_ = 1;

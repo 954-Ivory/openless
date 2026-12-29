@@ -66,6 +66,7 @@ void OpenLessCompositionState::Reset() {
   terminated_text.clear();
   terminated_text_captured = false;
   original_text.clear();
+  last_preview.clear();
   original_text_captured = false;
   owner_token = 0;
   owner_process_id = 0;
@@ -139,13 +140,17 @@ STDMETHODIMP OpenLessEditSession::DoEditSession(TfEditCookie edit_cookie) {
   } else {
     switch (op_) {
     case OpenLessEditOp::kCommit:
-      hr = InsertText(edit_cookie);
+      hr = async_state_ && async_state_->multiline
+               ? CommitRestored(edit_cookie, *async_state_->multiline)
+               : InsertText(edit_cookie);
       break;
     case OpenLessEditOp::kUpdate:
       hr = UpdateComposition(edit_cookie);
       break;
     case OpenLessEditOp::kFinish:
-      hr = FinishComposition(edit_cookie);
+      hr = async_state_ && async_state_->multiline
+               ? PrepareMultiline(edit_cookie, *async_state_->multiline)
+               : FinishComposition(edit_cookie);
       break;
     case OpenLessEditOp::kCancel:
       hr = CancelComposition(edit_cookie);
@@ -274,6 +279,7 @@ HRESULT OpenLessEditSession::UpdateComposition(TfEditCookie edit_cookie) {
   }
   hr = range->SetText(edit_cookie, 0, text_.c_str(), static_cast<LONG>(text_.size()));
   if (SUCCEEDED(hr)) {
+    composition_->last_preview = std::move(text_);
     ApplyOpenLessInputDisplayAttribute(edit_cookie, context_, range);
     hr = range->Collapse(edit_cookie, TF_ANCHOR_END);
     if (SUCCEEDED(hr)) {
@@ -357,6 +363,86 @@ HRESULT OpenLessEditSession::CancelComposition(TfEditCookie edit_cookie) {
     composition_->Reset();
   }
   return FAILED(hr) ? hr : selection_hr;
+}
+
+using Microsoft::WRL::ComPtr;
+
+bool OpenLessMultilineFinish::IsFocused(ITfContext *current) const {
+  if (cancelled || !manager || !target || GetFocus() != target || current != context.Get()) {
+    return false;
+  }
+  GUITHREADINFO foreground{sizeof(GUITHREADINFO)};
+  if (!GetGUIThreadInfo(0, &foreground) || foreground.hwndFocus != target) {
+    return false;
+  }
+  ComPtr<ITfDocumentMgr> document;
+  ComPtr<ITfContext> top;
+  return SUCCEEDED(manager->GetFocus(&document)) && document &&
+         SUCCEEDED(document->GetTop(&top)) && top.Get() == current && !cancelled;
+}
+
+namespace {
+bool GetExtent(ITfRange *range, LONG *start, LONG *length) {
+  ComPtr<ITfRangeACP> acp;
+  return range && SUCCEEDED(range->QueryInterface(IID_PPV_ARGS(&acp))) &&
+         SUCCEEDED(acp->GetExtent(start, length)) && *start >= 0 && *length >= 0;
+}
+
+bool SelectionMatches(ITfContext *context, TfEditCookie cookie, LONG position,
+                      const std::wstring &expected) {
+  TF_SELECTION selection{};
+  ULONG fetched = 0;
+  HRESULT hr = context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+  ComPtr<ITfRange> range;
+  range.Attach(selection.range);
+  LONG start = 0, length = 0;
+  std::wstring actual;
+  return hr == S_OK && fetched == 1 && GetExtent(range.Get(), &start, &length) &&
+         start == position && static_cast<size_t>(length) == expected.size() &&
+         SUCCEEDED(ReadOpenLessRangeText(cookie, range.Get(), &actual)) && actual == expected;
+}
+} // namespace
+
+HRESULT OpenLessEditSession::PrepareMultiline(TfEditCookie cookie,
+                                              OpenLessMultilineFinish &finish) {
+  // Never infer the replacement range from the current caret. A user edit,
+  // a deactivation, or a change of target invalidates the two-stage submit.
+  if (!composition_ || !composition_->composition || !composition_->original_text_captured ||
+      composition_->owner_token != composition_owner_ ||
+      composition_->owner_process_id != composition_process_id_ ||
+      !finish.IsFocused(context_)) {
+    return kStatusCompositionConflict;
+  }
+  ComPtr<ITfRange> range;
+  LONG length = 0;
+  std::wstring visible;
+  if (FAILED(composition_->composition->GetRange(&range)) ||
+      !GetExtent(range.Get(), &finish.start, &length) ||
+      length > LONG_MAX - finish.start ||
+      FAILED(ReadOpenLessRangeText(cookie, range.Get(), &visible)) ||
+      visible != composition_->last_preview ||
+      !SelectionMatches(context_, cookie, finish.start + length, L"") ||
+      finish.cancelled) {
+    return kStatusCompositionConflict;
+  }
+
+  finish.original = composition_->original_text;
+  const HRESULT hr = CancelComposition(cookie);
+  if (hr == S_OK && !finish.cancelled) {
+    finish.pending = std::move(text_);
+    return S_OK;
+  }
+  return FAILED(hr) ? hr : kStatusCompositionConflict;
+}
+
+HRESULT OpenLessEditSession::CommitRestored(TfEditCookie cookie,
+                                           const OpenLessMultilineFinish &finish) {
+  if (!finish.IsFocused(context_) || finish.start < 0 ||
+      !SelectionMatches(context_, cookie, finish.start, finish.original) ||
+      finish.cancelled) {
+    return kStatusCompositionConflict;
+  }
+  return InsertText(cookie);
 }
 
 HRESULT OpenLessEditSession::FinishComposition(TfEditCookie edit_cookie) {

@@ -38,6 +38,7 @@ private:
                        bool legacy_commit_payload = false);
   LRESULT QuerySubmit(const COPYDATASTRUCT *copy_data);
   void RunPendingSubmit(uint32_t token);
+  void CompleteSubmit(HRESULT result, bool dispatched);
   void CancelPendingSubmit();
   HRESULT CommitTextOnOwnerThread(const std::wstring &text, OpenLessEditOp op,
                                   uint32_t composition_owner, uint32_t composition_process_id,
@@ -61,6 +62,7 @@ private:
   std::wstring submit_text_;
   OpenLessEditOp submit_op_ = OpenLessEditOp::kCommit;
   std::shared_ptr<OpenLessAsyncEditState> async_edit_;
+  std::shared_ptr<OpenLessMultilineFinish> multiline_;
 
   std::shared_ptr<OpenLessCompositionState> composition_ = std::make_shared<OpenLessCompositionState>();
 };

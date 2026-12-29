@@ -1,5 +1,6 @@
 #include "text_service.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <utility>
@@ -63,6 +64,23 @@ bool ReadToken(const COPYDATASTRUCT *copy_data, uint32_t *token) {
   }
   std::memcpy(token, copy_data->lpData, sizeof(uint32_t));
   return *token != 0;
+}
+
+bool IsLineBreak(wchar_t ch) {
+  return ch == L'\n' || ch == L'\r' || ch == L'\u2028' || ch == L'\u2029';
+}
+
+// Preserve the real transcript; flatten only the temporary range shown by TSF.
+void FlattenPreview(std::wstring &text) {
+  size_t out = 0;
+  for (size_t i = 0; i < text.size(); ++i) {
+    const wchar_t ch = text[i];
+    if (ch == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') {
+      ++i;
+    }
+    text[out++] = IsLineBreak(ch) ? L' ' : ch;
+  }
+  text.resize(out);
 }
 
 bool TargetWindowIsFocused(uintptr_t target_window) {
@@ -358,6 +376,15 @@ LRESULT OpenLessTextService::AcceptSubmit(const COPYDATASTRUCT *copy_data, OpenL
   submit_text_.assign(text_bytes / sizeof(wchar_t), L'\0');
   std::memcpy(submit_text_.data(), static_cast<const BYTE *>(copy_data->lpData) + text_offset,
               text_bytes);
+  if (op == OpenLessEditOp::kUpdate) {
+    FlattenPreview(submit_text_);
+  } else if (op == OpenLessEditOp::kFinish && composition_ && composition_->composition &&
+             std::any_of(submit_text_.begin(), submit_text_.end(), IsLineBreak)) {
+    multiline_ = std::make_shared<OpenLessMultilineFinish>();
+    multiline_->manager = thread_mgr_;
+    multiline_->context = composition_->context;
+    multiline_->target = reinterpret_cast<HWND>(target_window);
+  }
   submit_token_ = token;
   submit_composition_owner_ = composition_owner;
   submit_composition_process_id_ = composition_process_id;
@@ -399,9 +426,9 @@ LRESULT OpenLessTextService::QuerySubmit(const COPYDATASTRUCT *copy_data) {
       // before invoking DoEditSession.
       dispatched = true;
     }
-    submit_status_ = StatusFromHResult(async_edit_->result,
-                                       update_failed_before_composition ? false : dispatched);
+    const HRESULT result = async_edit_->result;
     async_edit_.reset();
+    CompleteSubmit(result, !update_failed_before_composition && dispatched);
   }
   return submit_status_;
 }
@@ -454,10 +481,32 @@ void OpenLessTextService::RunPendingSubmit(uint32_t token) {
     async_edit_ = std::move(async_edit); // QuerySubmit reports it once TSF runs the session.
     return;
   }
-  submit_status_ = StatusFromHResult(hr, dispatched);
+  CompleteSubmit(hr, dispatched);
+}
+
+void OpenLessTextService::CompleteSubmit(HRESULT result, bool dispatched) {
+  if (multiline_ && submit_op_ == OpenLessEditOp::kFinish && result == S_OK &&
+      !multiline_->pending.empty() && !multiline_->cancelled) {
+    // The old composition must have ended in the host before inserting the
+    // formatted text. Keep the original token pending across the two locks.
+    submit_text_ = std::move(multiline_->pending);
+    submit_op_ = OpenLessEditOp::kCommit;
+    if (PostMessageW(message_window_, kRunSubmitMessage, submit_token_, 0)) {
+      return;
+    }
+    result = E_FAIL;
+    submit_text_.clear();
+  }
+  // After a draft has been touched, never signal that a blind retry is safe.
+  submit_status_ = StatusFromHResult(result, dispatched || multiline_ != nullptr);
+  multiline_.reset();
 }
 
 void OpenLessTextService::CancelPendingSubmit() {
+  if (multiline_) {
+    multiline_->cancelled = true;
+    multiline_.reset();
+  }
   if (async_edit_) {
     async_edit_->cancelled = true;
     async_edit_.reset();
@@ -587,6 +636,7 @@ HRESULT OpenLessTextService::CommitTextOnOwnerThread(
 
   const TfClientId client_id = client_id_;
   auto sync_state = std::make_shared<OpenLessAsyncEditState>();
+  sync_state->multiline = multiline_;
   auto *session = new (std::nothrow) OpenLessEditSession(
       context, text, op, composition_owner, composition_process_id, composition_,
       static_cast<ITfCompositionSink *>(this),
@@ -603,7 +653,8 @@ HRESULT OpenLessTextService::CommitTextOnOwnerThread(
 
   const bool synchronous_rejected =
       hr == TF_E_SYNCHRONOUS || (SUCCEEDED(hr) && edit_result == TF_E_SYNCHRONOUS);
-  if (!synchronous_rejected) {
+  if (!synchronous_rejected || sync_state->started ||
+      (sync_state->multiline && sync_state->multiline->cancelled)) {
     *dispatched = sync_state->started;
     context->Release();
     if (FAILED(hr)) {
@@ -615,6 +666,7 @@ HRESULT OpenLessTextService::CommitTextOnOwnerThread(
   // Hosts such as Word refuse a synchronous lock; queue the edit instead and
   // let the caller poll for its completion.
   auto completion = std::make_shared<OpenLessAsyncEditState>();
+  completion->multiline = sync_state->multiline;
   auto *async_session = new (std::nothrow) OpenLessEditSession(
       context, text, op, composition_owner, composition_process_id, composition_,
       static_cast<ITfCompositionSink *>(this), completion);
