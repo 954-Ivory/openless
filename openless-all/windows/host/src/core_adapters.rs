@@ -2060,8 +2060,8 @@ mod frozen_native_insertion_tests {
         MacosNewlineMode, PasteShortcut, WindowsInsertionMode, WindowsSendInputNewlineMode,
     };
 
-    #[test]
-    fn cleanup_retention_covers_all_native_insertion_modes() {
+    #[tokio::test]
+    async fn cleanup_retention_covers_all_native_insertion_modes() {
         for mode in [
             WindowsInsertionMode::Tsf,
             WindowsInsertionMode::SendInput,
@@ -2079,8 +2079,7 @@ mod frozen_native_insertion_tests {
             {
                 let mut inserter = NativeTextInserter::new(app_handle_slot(), backend_slot());
                 inserter.insertion_target = Some(Default::default());
-                let session =
-                    runtime::block_on(inserter.begin(SessionId::new(), Arc::new(context))).unwrap();
+                let session = inserter.begin(SessionId::new(), Arc::new(context)).await.unwrap();
                 assert_eq!(
                     session.retains_cleanup_on_terminal_error(),
                     expected,

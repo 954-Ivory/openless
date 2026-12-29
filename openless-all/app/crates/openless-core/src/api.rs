@@ -1942,6 +1942,11 @@ struct DeliveryReleaseGuard {
 }
 
 impl OrderedDeliveryQueue {
+    fn is_idle(&self) -> bool {
+        let state = self.state.lock().expect("delivery queue lock poisoned");
+        state.head == state.next_ticket
+    }
+
     fn claim(self: &Arc<Self>) -> (DeliveryWaiter, DeliveryReleaseGuard) {
         let ticket = {
             let mut state = self.state.lock().expect("delivery queue lock poisoned");
@@ -9972,7 +9977,18 @@ impl OpenLessBackend {
             context.recording.silence_after_ms,
         );
         if context.insertion.enabled {
-            let defer_preparation = inserter.defer_preparation_until_stop();
+            // A foreground composition needs an insertion session before the first
+            // partial. Capture is exclusive here; older submissions already own a
+            // FIFO ticket. Also wait out native cleanup retained after cancellation.
+            let live_composition = context.insertion.composition_input
+                && context.output_target == DictationOutputTarget::ForegroundApp
+                && !context.recording.transcribe_after_stop
+                && self.dictation_delivery_queue.is_idle()
+                && self.text_insertions
+                    .lock()
+                    .expect("text insertion registry lock poisoned")
+                    .is_empty();
+            let defer_preparation = inserter.defer_preparation_until_stop() && !live_composition;
             let insertion_context = Arc::clone(&context);
             let task_spawner = Arc::clone(&self.deps.task_spawner);
             let resources = Arc::clone(&starting_resources);
@@ -21771,6 +21787,54 @@ mod tests {
         fn cancel(&self) -> BoxFuture<'static, Result<(), BackendError>> {
             boxed(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn foreground_composition_prepares_during_capture_only_with_an_idle_delivery_lane() {
+        struct LiveInserter;
+        impl TextInserter for LiveInserter {
+            fn resolve_session_policy(
+                &self, _: &crate::UserPreferences, _: Option<&str>,
+            ) -> crate::InsertionSessionPolicy {
+                crate::InsertionSessionPolicy { allow_streaming: false, composition_input: true }
+            }
+            fn defer_preparation_until_stop(&self) -> bool { true }
+            fn begin(
+                &self, _: SessionId, _: Arc<DictationContext>,
+            ) -> BoxFuture<'static, Result<Arc<dyn TextInsertionSession>, BackendError>> {
+                boxed(async {
+                    Ok(Arc::new(CompositionRecorder(Arc::default())) as Arc<dyn TextInsertionSession>)
+                })
+            }
+        }
+        let data = TestDataDir::new("live-composition");
+        let mut deps = BackendDependencies::unsupported();
+        deps.host_actions = Arc::new(FakeHost::default());
+        deps.credential_store = llm_configured_credentials();
+        deps.text_inserter = Arc::new(LiveInserter);
+        deps.task_spawner = Arc::new(TokioTaskSpawner);
+        deps.dictation_engine = Arc::new(crate::testing::FixtureDictationEngine::successful(
+            "raw", "final",
+        ));
+        let backend = OpenLessBackend::new(
+            BackendConfig { data_dir: data.path().to_path_buf(), ..Default::default() },
+            deps,
+        ).unwrap();
+        backend.start().await.unwrap();
+        let prepared = |id: SessionId| {
+            backend.text_insertions.lock().unwrap()[&id].peek().is_some_and(Result::is_ok)
+        };
+        let first = backend.start_dictation().await.unwrap();
+        assert!(prepared(first));
+        backend.cancel_dictation(Some(first)).await.unwrap();
+        let predecessor = backend.dictation_delivery_queue.claim();
+        let queued = backend.start_dictation().await.unwrap();
+        assert!(!prepared(queued));
+        drop(predecessor);
+        backend.cancel_dictation(Some(queued)).await.unwrap();
+        let next = backend.start_dictation().await.unwrap();
+        assert!(prepared(next));
+        backend.cancel_dictation(Some(next)).await.unwrap();
     }
 
     fn composition_test_insertion(
