@@ -33,7 +33,8 @@ pub(super) trait SelectionPlatformBridge: Send + Sync {
         target: &crate::selection::SelectionInsertionTarget,
         text: &str,
     ) -> Result<(), BackendError> {
-        crate::selection::protect_selection_original(target, text).map_err(|_| {
+        crate::selection::protect_selection_original(target, text).map_err(|error| {
+            log::warn!("[selection] protect_selection_original failed: {error}");
             BackendError::new(BackendErrorCode::Platform, "selectionOriginalCopyFailed")
         })
     }
@@ -78,6 +79,13 @@ impl SelectionPlatformBridge for NativeSelectionPlatformBridge {
             ));
         }
         let source_app = crate::selection::front_app_for_target(&target);
+        #[cfg(windows)]
+        let (target, text) = {
+            let mut target = target;
+            let text = crate::selection::capture_selection_text(&mut target)?;
+            (target, text)
+        };
+        #[cfg(not(windows))]
         let text = crate::selection::read_selection_for_validation();
         if !crate::selection::capture_is_current(&target) {
             return Err(BackendError::new(
