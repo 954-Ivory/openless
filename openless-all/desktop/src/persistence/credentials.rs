@@ -312,6 +312,33 @@ fn store_credentials_cache(root: &CredsRoot) {
     clear_vault_read_error();
 }
 
+// Keep diagnostics separate from credential payloads. Neither a channel name
+// nor an endpoint, account, error string or transcript belongs in this file.
+#[cfg(windows)]
+fn trace_channels(event: &'static str, root: Option<&CredsRoot>) {
+    use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
+    let Ok(dir) = super::data_dir() else { return };
+    let path = dir.join("channel-state.log");
+    let rotate = path.metadata().is_ok_and(|m| m.len() >= 64 * 1024);
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!rotate)
+        .truncate(rotate)
+        .open(path)
+    else { return };
+    let now = chrono::Utc::now().to_rfc3339();
+    if let Some(root) = root {
+        let _ = writeln!(file, "{now} {event} rev={} asr={} llm={}",
+            root.metadata_revision, root.providers.asr.len(), root.providers.llm.len());
+    } else {
+        let _ = writeln!(file, "{now} {event}");
+    }
+}
+
 fn record_vault_read_failure(error: &anyhow::Error) {
     let chain = if error.downcast_ref::<serde_json::Error>().is_some() {
         "credential payload could not be decoded".to_string()
@@ -321,6 +348,8 @@ fn record_vault_read_failure(error: &anyhow::Error) {
     *last_vault_read_error_slot().lock() = Some(chain.clone());
     let mut logged = last_vault_read_error_logged_slot().lock();
     if logged.as_deref() != Some(chain.as_str()) {
+        #[cfg(windows)]
+        trace_channels("read-failed", None);
         log::warn!("[vault] credential read failed: {chain}");
         *logged = Some(chain);
     }
@@ -1390,6 +1419,14 @@ fn save_chunked_credentials_with(
         return Err(VaultCommitFailure::Unchanged.into());
     }
 
+    // The process-local lock does not cover a writer in another instance.
+    // Never publish over a generation that changed during staging.
+    if !matches!(read(KEYRING_CREDENTIALS_ACCOUNT), Ok(head) if head == previous_head) {
+        for account in &accounts {
+            let _ = delete(account);
+        }
+        return Err(VaultCommitFailure::Unchanged.into());
+    }
     let _publication = write(KEYRING_CREDENTIALS_ACCOUNT, &candidate_head);
     match read(KEYRING_CREDENTIALS_ACCOUNT) {
         Ok(Some(head)) if head == candidate_head => {}
@@ -1498,6 +1535,16 @@ fn get_keyring_password_native(account: &str) -> Result<Option<String>> {
         loop {
             match keyring_entry_for(account)?.get_password() {
                 Ok(value) => return Ok(Some(value)),
+                Err(keyring::Error::NoEntry)
+                    if account == KEYRING_CREDENTIALS_ACCOUNT && attempt == 0 =>
+                {
+                    // A transient miss here would otherwise cache the legacy
+                    // (possibly ASR-only) directory for the entire process.
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        KEYRING_READ_RETRY_BACKOFF_MS,
+                    ));
+                }
                 Err(keyring::Error::NoEntry) => return Ok(None),
                 Err(e) => {
                     attempt += 1;
@@ -1602,6 +1649,10 @@ fn load_keyring_credentials_with(
     };
 
     let root = decode_single_credentials(&json)?;
+    #[cfg(windows)]
+    if !VAULT_LOAD_TRACED.swap(true, Ordering::SeqCst) {
+        trace_channels("load", Some(&root));
+    }
     if consolidate {
         if let Err(error) = write(KEYRING_SINGLE_CREDENTIALS_ACCOUNT, &json) {
             log::warn!("[vault] single-item credential migration deferred: {error}");
@@ -1865,10 +1916,14 @@ fn load_credentials_for_update_unbound() -> Result<CredsRoot> {
 fn finish_credential_write(root: &CredsRoot, outcome: Result<()>) -> Result<()> {
     match outcome {
         Ok(()) => {
+            #[cfg(windows)]
+            trace_channels("saved", Some(root));
             store_credentials_cache(root);
             Ok(())
         }
         Err(error) => {
+            #[cfg(windows)]
+            trace_channels("save-failed", Some(root));
             if !matches!(
                 error.downcast_ref::<VaultCommitFailure>(),
                 Some(VaultCommitFailure::Unchanged)
@@ -1880,7 +1935,42 @@ fn finish_credential_write(root: &CredsRoot, outcome: Result<()>) -> Result<()> 
     }
 }
 
+#[cfg(windows)]
+static VAULT_LOAD_TRACED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn directory_advanced(cached: &CredsRoot, stored: &CredsRoot) -> bool {
+    stored.metadata_revision > cached.metadata_revision
+        || stored.providers.llm.keys().any(|id| !cached.providers.llm.contains_key(id))
+        || stored.providers.asr.keys().any(|id| !cached.providers.asr.contains_key(id))
+}
+
+// Called under credentials_lock. Compare the persisted directory to the base
+// of the edit, never to its result: an intentional user deletion must work.
+#[cfg(windows)]
+fn refresh_windows_directory() -> Result<bool> {
+    let Some(mut stored) = load_keyring_credentials().inspect_err(record_vault_read_failure)? else {
+        return Ok(false);
+    };
+    migrate_channels(&mut stored);
+    let Some(mut cached) = credentials_cache().lock().clone() else {
+        return Ok(false);
+    };
+    // A migrated in-memory view can be one revision ahead of its backing data.
+    migrate_channels(&mut cached);
+    let stale = directory_advanced(&cached, &stored);
+    if stale {
+        trace_channels("refreshed", Some(&stored));
+        store_credentials_cache(&stored);
+    }
+    Ok(stale)
+}
+
 fn save_credentials(root: &CredsRoot) -> Result<()> {
+    #[cfg(windows)]
+    if refresh_windows_directory()? {
+        return Err(VaultCommitFailure::Unchanged.into());
+    }
     let mut cleaned = clean_credentials(root);
     let current_revision = credentials_cache()
         .lock()
@@ -2964,6 +3054,14 @@ impl CredentialsVault {
 
     pub fn load_metadata() -> Result<openless_core::CredentialMetadata> {
         let _guard = credentials_lock().lock();
+        #[cfg(windows)]
+        {
+            let missing_llm = credentials_cache().lock().as_ref()
+                .is_some_and(|root| root.providers.llm.is_empty());
+            if missing_llm {
+                refresh_windows_directory()?;
+            }
+        }
         let metadata = credential_metadata(&load_credentials_for_update()?);
 
         #[cfg(target_os = "macos")]
@@ -4816,6 +4914,66 @@ mod encrypted_sync_tests {
                 initial.get(KEYRING_CREDENTIALS_ACCOUNT)
             );
         }
+    }
+
+    #[test]
+    fn channel_generation_change_during_staging_keeps_the_newer_directory() {
+        let original = serde_json::to_string(&root_with_secret("fixture-a")).unwrap();
+        let other = serde_json::to_string(&root_with_secret("fixture-b")).unwrap();
+        let vault = RefCell::new(installed_chunks(&original, Some("original")));
+        let concurrent = installed_chunks(&other, Some("other"));
+        let result = save_chunked_credentials_with(
+            &original,
+            |account| Ok(vault.borrow().get(account).cloned()),
+            |account, value| {
+                assert_ne!(account, KEYRING_CREDENTIALS_ACCOUNT);
+                let mut map = vault.borrow_mut();
+                map.insert(account.into(), value.into());
+                map.extend(concurrent.clone());
+                Ok(())
+            },
+            |account| {
+                vault.borrow_mut().remove(account);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<VaultCommitFailure>(),
+            Some(VaultCommitFailure::Unchanged)
+        ));
+        assert_eq!(vault.borrow()[KEYRING_CREDENTIALS_ACCOUNT],
+                   concurrent[KEYRING_CREDENTIALS_ACCOUNT]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn channel_generation_round_trip_recovers_a_stale_asr_only_snapshot() {
+        let mut cached = CredsRoot::default();
+        cached.providers.asr.insert("stepfun".into(), CredsAsrEntry {
+            channel: ChannelMeta { providerType: Some("stepfun".into()), ..Default::default() },
+            ..Default::default()
+        });
+        migrate_channels(&mut cached);
+        let mut latest = cached.clone();
+        latest.providers.llm.insert("custom".into(), CredsLlmEntry {
+            channel: ChannelMeta { providerType: Some("custom".into()), ..Default::default() },
+            apiKey: Some("fixture".into()),
+            baseURL: Some("http://127.0.0.1:18765/v1".into()),
+            model: Some("doubao-polish".into()),
+            ..Default::default()
+        });
+        let payload = serde_json::to_string(&clean_credentials(&latest)).unwrap();
+        let vault = installed_chunks(&payload, Some("roundtrip"));
+        let mut stored = load_keyring_credentials_with(
+            |account| Ok(vault.get(account).cloned()),
+            |_, _| panic!("unexpected write"),
+            false,
+        ).unwrap().unwrap();
+        migrate_channels(&mut stored);
+        assert!(directory_advanced(&cached, &stored));
+        assert_eq!(stored.providers.asr.len(), 1);
+        assert_eq!(stored.providers.llm["custom"].model.as_deref(), Some("doubao-polish"));
+        assert!(!directory_advanced(&stored, &stored));
     }
 
     #[test]
