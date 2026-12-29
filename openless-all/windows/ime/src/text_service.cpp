@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#include <string_view>
 #include <utility>
 
 #include "display_attribute.h"
@@ -81,6 +82,16 @@ void FlattenPreview(std::wstring &text) {
     text[out++] = IsLineBreak(ch) ? L' ' : ch;
   }
   text.resize(out);
+}
+
+bool IsChromiumEditor(HWND target) {
+  wchar_t buffer[128] = {};
+  const int size = GetClassNameW(target, buffer, 128);
+  if (size <= 0) {
+    return false;
+  }
+  const std::wstring_view name(buffer, size);
+  return name == L"Chrome_RenderWidgetHostHWND" || name.find(L"Chrome_WidgetWin_") == 0;
 }
 
 bool TargetWindowIsFocused(uintptr_t target_window) {
@@ -384,6 +395,7 @@ LRESULT OpenLessTextService::AcceptSubmit(const COPYDATASTRUCT *copy_data, OpenL
     multiline_->manager = thread_mgr_;
     multiline_->context = composition_->context;
     multiline_->target = reinterpret_cast<HWND>(target_window);
+    multiline_->keep_composition = IsChromiumEditor(multiline_->target);
   }
   submit_token_ = token;
   submit_composition_owner_ = composition_owner;
@@ -485,12 +497,13 @@ void OpenLessTextService::RunPendingSubmit(uint32_t token) {
 }
 
 void OpenLessTextService::CompleteSubmit(HRESULT result, bool dispatched) {
-  if (multiline_ && submit_op_ == OpenLessEditOp::kFinish && result == S_OK &&
+  if (multiline_ && !multiline_->completing && submit_op_ == OpenLessEditOp::kFinish && result == S_OK &&
       !multiline_->pending.empty() && !multiline_->cancelled) {
-    // The old composition must have ended in the host before inserting the
-    // formatted text. Keep the original token pending across the two locks.
+    // Keep the same token across both locks. In Chromium the second edit
+    // finishes the original composition instead of starting an implicit one.
+    multiline_->completing = true;
     submit_text_ = std::move(multiline_->pending);
-    submit_op_ = OpenLessEditOp::kCommit;
+    submit_op_ = multiline_->keep_composition ? OpenLessEditOp::kFinish : OpenLessEditOp::kCommit;
     if (PostMessageW(message_window_, kRunSubmitMessage, submit_token_, 0)) {
       return;
     }

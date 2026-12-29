@@ -16,6 +16,8 @@ struct OpenLessMultilineFinish {
   std::wstring original;
   std::wstring pending;
   bool cancelled = false;
+  bool keep_composition = false;
+  bool completing = false;
 
   bool IsFocused(ITfContext *current) const;
 };
@@ -79,7 +81,7 @@ private:
   HRESULT UpdateComposition(TfEditCookie edit_cookie);
   HRESULT FinishComposition(TfEditCookie edit_cookie);
   HRESULT CancelComposition(TfEditCookie edit_cookie);
-  HRESULT PrepareMultiline(TfEditCookie edit_cookie, OpenLessMultilineFinish &finish);
+  HRESULT FinishMultiline(TfEditCookie edit_cookie, OpenLessMultilineFinish &finish);
   HRESULT CommitRestored(TfEditCookie edit_cookie, const OpenLessMultilineFinish &finish);
   HRESULT GetSelectionRange(TfEditCookie edit_cookie, ITfRange **range);
 

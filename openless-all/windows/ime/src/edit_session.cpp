@@ -161,7 +161,7 @@ STDMETHODIMP OpenLessEditSession::DoEditSession(TfEditCookie edit_cookie) {
       break;
     case OpenLessEditOp::kFinish:
       hr = async_state_ && async_state_->multiline
-               ? PrepareMultiline(edit_cookie, *async_state_->multiline)
+               ? FinishMultiline(edit_cookie, *async_state_->multiline)
                : FinishComposition(edit_cookie);
       break;
     case OpenLessEditOp::kCancel:
@@ -490,8 +490,8 @@ HRESULT OpenLessEditSession::YieldPreview(TfEditCookie cookie) {
   return S_OK;
 }
 
-HRESULT OpenLessEditSession::PrepareMultiline(TfEditCookie cookie,
-                                              OpenLessMultilineFinish &finish) {
+HRESULT OpenLessEditSession::FinishMultiline(TfEditCookie cookie,
+                                             OpenLessMultilineFinish &finish) {
   // Never infer the replacement range from the current caret. A user edit,
   // a deactivation, or a change of target invalidates the two-stage submit.
   if (!composition_ || !composition_->composition || !composition_->original_text_captured ||
@@ -501,16 +501,34 @@ HRESULT OpenLessEditSession::PrepareMultiline(TfEditCookie cookie,
     return kStatusCompositionConflict;
   }
   ComPtr<ITfRange> range;
-  LONG length = 0;
+  LONG start = 0, length = 0;
   std::wstring visible;
   if (FAILED(composition_->composition->GetRange(&range)) ||
-      !GetExtent(range.Get(), &finish.start, &length) ||
-      length > LONG_MAX - finish.start ||
+      !GetExtent(range.Get(), &start, &length) ||
+      length > LONG_MAX - start ||
       FAILED(ReadOpenLessRangeText(cookie, range.Get(), &visible)) ||
       visible != composition_->last_preview ||
-      !SelectionMatches(context_, cookie, finish.start + length, L"") ||
+      !SelectionMatches(context_, cookie, start + length, L"") ||
       finish.cancelled) {
     return kStatusCompositionConflict;
+  }
+
+  if (finish.completing) {
+    if (!finish.keep_composition || start != finish.start || length != 0 ||
+        !composition_->composition || !finish.IsFocused(context_)) {
+      return kStatusCompositionConflict;
+    }
+    return FinishComposition(cookie);
+  }
+
+  finish.start = start;
+  if (finish.keep_composition) {
+    // A fresh InsertTextAtSelection can make Chromium expose the whole
+    // multiline result twice (composition + insertion). Clear only the visible
+    // draft now. Keep the original TSF range until the next edit lock, where
+    // SetText and EndComposition commit the formatted text together.
+    finish.pending.swap(text_);
+    return UpdateComposition(cookie);
   }
 
   finish.original = composition_->original_text;
