@@ -1366,7 +1366,7 @@ fn save_chunked_credentials_with(
     mut read: impl FnMut(&str) -> Result<Option<String>>,
     mut write: impl FnMut(&str, &str) -> Result<()>,
     mut delete: impl FnMut(&str) -> Result<()>,
-) -> Result<()> {
+) -> Result<CredsChunkManifest> {
     let previous_head =
         read(KEYRING_CREDENTIALS_ACCOUNT).map_err(|_| VaultCommitFailure::Unchanged)?;
     let previous = match previous_head.as_deref() {
@@ -1443,7 +1443,7 @@ fn save_chunked_credentials_with(
             let _ = delete(&chunk_account(previous.generation.as_deref(), index));
         }
     }
-    Ok(())
+    Ok(candidate)
 }
 
 fn chunk_account(generation: Option<&str>, index: usize) -> String {
@@ -1618,6 +1618,98 @@ fn set_keyring_password_native(account: &str, value: &str) -> Result<()> {
         .with_context(|| format!("write system credential vault {account}"))
 }
 
+fn read_credential_chunks(
+    generation: Option<&str>,
+    count: usize,
+    mut read: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<String> {
+    let mut json = String::new();
+    for index in 0..count {
+        let account = chunk_account(generation, index);
+        let chunk = read(&account)?
+            .ok_or_else(|| anyhow::anyhow!("missing system credential vault chunk {index}"))?;
+        json.push_str(&chunk);
+    }
+    Ok(json)
+}
+
+// A successful Windows read can return an older, valid directory after
+// sign-in. Remember only the location of the last confirmed generation.
+#[cfg(windows)]
+#[derive(Serialize, Deserialize)]
+struct ChannelCheckpoint {
+    revision: u64,
+    generation: uuid::Uuid,
+    chunks: usize,
+}
+
+#[cfg(windows)]
+impl ChannelCheckpoint {
+    fn path() -> Option<PathBuf> {
+        if cfg!(test) {
+            return None;
+        }
+        Some(
+            PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                .join(crate::build_identity::DIRECTORY)
+                .join("channel-generation.json"),
+        )
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    fn new(manifest: &CredsChunkManifest, revision: u64) -> Result<Self> {
+        let id = manifest.generation.as_deref().context("missing generation")?;
+        Ok(Self {
+            revision,
+            generation: uuid::Uuid::parse_str(id)?,
+            chunks: manifest.chunks,
+        })
+    }
+
+    fn persist(&self, path: &Path) -> Result<()> {
+        let dir = path.parent().context("missing channel checkpoint directory")?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+
+    fn recover(
+        &self,
+        current: &CredsRoot,
+        read: impl FnMut(&str) -> Result<Option<String>>,
+    ) -> Result<Option<CredsRoot>> {
+        // Never resurrect an intentionally removed channel at a newer revision.
+        if self.revision <= current.metadata_revision {
+            return Ok(None);
+        }
+        anyhow::ensure!((1..=4096).contains(&self.chunks), "invalid channel checkpoint size");
+        let generation = self.generation.to_string();
+        let json = zeroize::Zeroizing::new(read_credential_chunks(Some(&generation), self.chunks, read)?);
+        let recovered = decode_single_credentials(&json)?;
+        anyhow::ensure!(
+            recovered.metadata_revision == self.revision,
+            "channel checkpoint revision mismatch"
+        );
+        Ok(Some(recovered))
+    }
+}
+
+#[cfg(windows)]
+fn remember_channels(manifest: &CredsChunkManifest, root: &CredsRoot) {
+    let Some(path) = ChannelCheckpoint::path() else { return };
+    let result = ChannelCheckpoint::new(manifest, root.metadata_revision)
+        .and_then(|checkpoint| checkpoint.persist(&path));
+    if result.is_err() {
+        trace_channels("checkpoint-failed", Some(root));
+    }
+}
+
 fn load_keyring_credentials_with(
     mut read: impl FnMut(&str) -> Result<Option<String>>,
     mut write: impl FnMut(&str, &str) -> Result<()>,
@@ -1634,16 +1726,10 @@ fn load_keyring_credentials_with(
         return Ok(None);
     };
 
-    let json = if let Some(manifest) = read_chunk_manifest(&json_or_manifest) {
+    let manifest = read_chunk_manifest(&json_or_manifest);
+    let json = if let Some(manifest) = &manifest {
         log_vault_source_once("credentials.v1 chunks");
-        let mut json = String::new();
-        for index in 0..manifest.chunks {
-            let account = chunk_account(manifest.generation.as_deref(), index);
-            let chunk = read(&account)?
-                .ok_or_else(|| anyhow::anyhow!("missing system credential vault chunk {index}"))?;
-            json.push_str(&chunk);
-        }
-        json
+        read_credential_chunks(manifest.generation.as_deref(), manifest.chunks, &mut read)?
     } else {
         json_or_manifest
     };
@@ -1652,6 +1738,29 @@ fn load_keyring_credentials_with(
     #[cfg(windows)]
     if !VAULT_LOAD_TRACED.swap(true, Ordering::SeqCst) {
         trace_channels("load", Some(&root));
+    }
+    #[cfg(windows)]
+    if let Some(path) = ChannelCheckpoint::path() {
+        let checkpoint = ChannelCheckpoint::read(&path);
+        if let Some(saved) = &checkpoint {
+            match saved.recover(&root, &mut read) {
+                Ok(Some(recovered)) => {
+                    trace_channels("checkpoint-recovered", Some(&recovered));
+                    return Ok(Some(recovered));
+                }
+                // Keep the working ASR channels when the saved generation
+                // is incomplete. A later metadata refresh can try it again.
+                Err(_) => trace_channels("checkpoint-unavailable", Some(&root)),
+                Ok(None) => {}
+            }
+        }
+        if let Some(current) = &manifest {
+            if current.generation.is_some()
+                && checkpoint.is_none_or(|old| old.revision < root.metadata_revision)
+            {
+                remember_channels(current, &root);
+            }
+        }
     }
     if consolidate {
         if let Err(error) = write(KEYRING_SINGLE_CREDENTIALS_ACCOUNT, &json) {
@@ -1994,7 +2103,12 @@ fn save_credentials(root: &CredsRoot) -> Result<()> {
             delete_keyring_password(account);
             Ok(())
         },
-    );
+    )
+    .map(|manifest| {
+        // The vault commit is final. A local index error must not cause a
+        // second mutation of the already committed channel directory.
+        remember_channels(&manifest, &cleaned);
+    });
     finish_credential_write(&cleaned, outcome)?;
     remove_legacy_credentials_file_best_effort();
     Ok(())
@@ -4943,6 +5057,68 @@ mod encrypted_sync_tests {
         ));
         assert_eq!(vault.borrow()[KEYRING_CREDENTIALS_ACCOUNT],
                    concurrent[KEYRING_CREDENTIALS_ACCOUNT]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn channel_checkpoint_recovers_after_restart_and_respects_a_later_deletion() {
+        let dir = Temporary::new();
+        let path = dir.0.join("channel-generation.json");
+        let mut old = root_with_secret("synthetic-asr");
+        old.metadata_revision = 3;
+        let mut current = old.clone();
+        current.metadata_revision = 23;
+        current.providers.llm.insert("local-model".into(), CredsLlmEntry {
+            apiKey: Some("synthetic-key".into()),
+            model: Some("test-model".into()),
+            ..Default::default()
+        });
+        let vault = RefCell::new(HashMap::<String, String>::new());
+        let manifest = save_chunked_credentials_with(
+            &serde_json::to_string(&current).unwrap(),
+            |key| Ok(vault.borrow().get(key).cloned()),
+            |key, value| {
+                vault.borrow_mut().insert(key.into(), value.into());
+                Ok(())
+            },
+            |_| Ok(()),
+        ).unwrap();
+        ChannelCheckpoint::new(&manifest, current.metadata_revision).unwrap()
+            .persist(&path).unwrap();
+        let index: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(index.as_object().unwrap().len(), 3);
+        assert_eq!(index["revision"], 23);
+        assert_eq!(index["chunks"], manifest.chunks);
+        assert_eq!(index["generation"], manifest.generation.unwrap());
+
+        // A reboot exposes a valid but older head while the committed chunks survive.
+        vault.borrow_mut().extend(installed_chunks(&serde_json::to_string(&old).unwrap(), Some("old")));
+        let stale = read_root(&vault);
+        assert!(stale.providers.llm.is_empty());
+        let checkpoint = ChannelCheckpoint::read(&path).unwrap();
+        let recovered = checkpoint.recover(&stale, |key| Ok(vault.borrow().get(key).cloned()))
+            .unwrap().unwrap();
+        assert_eq!(recovered.metadata_revision, 23);
+        assert_eq!(recovered.providers.llm["local-model"].model.as_deref(), Some("test-model"));
+        assert_eq!(recovered.providers.asr.len(), 1);
+        for revision in [23, 24] {
+            old.metadata_revision = revision;
+            assert!(checkpoint.recover(&old, |_| panic!("unexpected older read")).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn channel_checkpoint_rejects_missing_or_mismatched_chunks() {
+        let current = root_with_secret("synthetic");
+        let checkpoint = ChannelCheckpoint { revision: 23, generation: uuid::Uuid::new_v4(), chunks: 1 };
+        assert!(checkpoint.recover(&current, |_| Ok(None)).is_err());
+        assert!(checkpoint.recover(&current, |_| Ok(Some("invalid".into()))).is_err());
+        let older = serde_json::to_string(&current).unwrap();
+        assert!(checkpoint.recover(&current, |_| Ok(Some(older.clone()))).is_err());
+        assert_eq!(current.providers.asr.len(), 1);
+        let invalid = ChannelCheckpoint { chunks: usize::MAX, ..checkpoint };
+        assert!(invalid.recover(&current, |_| panic!("invalid count")).is_err());
     }
 
     #[test]
