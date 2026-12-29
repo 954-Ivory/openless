@@ -18,24 +18,90 @@ extern "system" {
 struct Clipboard;
 struct Owner(Handle);
 impl Drop for Owner { fn drop(&mut self) { unsafe { DestroyWindow(self.0); } } }
-thread_local! { static OWNER: std::cell::RefCell<Option<Owner>> = const { std::cell::RefCell::new(None) }; }
+// Windows can synchronously notify the previous owner when another app clears
+// the clipboard. A Tokio worker can be parked or waiting on that very app.
+// Only the message thread owns the HWND. It never takes the delivery lock.
+static OWNER: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
 fn owner() -> Result<Handle, String> {
-    OWNER.with(|owner| {
-        let mut owner = owner.borrow_mut();
-        if owner.is_none() {
-            let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
-            let window = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, -3isize as Handle, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
-            if window.is_null() { return Err("clipboard owner window unavailable".into()); }
-            *owner = Some(Owner(window));
+    let mut slot = OWNER.lock().map_err(|_| "clipboard owner unavailable")?;
+    if let Some(hwnd) = *slot {
+        return Ok(hwnd as Handle);
+    }
+    let (ready, receiver) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("clipboard-owner".into())
+        .spawn(move || run_owner(ready))
+        .map_err(|_| "clipboard owner thread unavailable")?;
+    let hwnd = receiver
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .map_err(|_| "clipboard owner window unavailable")?;
+    *slot = Some(hwnd);
+    Ok(hwnd as Handle)
+}
+
+fn run_owner(ready: std::sync::mpsc::SyncSender<usize>) {
+    use ::windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG};
+    let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+    let window = unsafe {
+        CreateWindowExW(
+            0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, -3isize as Handle,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    if window.is_null() {
+        return;
+    }
+    let _owner = Owner(window);
+    if ready.send(window as usize).is_err() {
+        return;
+    }
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            DispatchMessageW(&msg);
         }
-        Ok(owner.as_ref().unwrap().0)
+    }
+    if let Ok(mut slot) = OWNER.lock() {
+        *slot = None;
+    }
+}
+
+#[test]
+fn clipboard_owner_responds_while_requesting_worker_is_parked() {
+    use ::windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_BLOCK, WM_DESTROYCLIPBOARD, WM_NULL,
+    };
+    // Probe only our own message-only window, without opening the clipboard.
+    let hwnd = owner().unwrap() as usize;
+    std::thread::spawn(move || {
+        for message in [WM_NULL, WM_DESTROYCLIPBOARD] {
+            let start = std::time::Instant::now();
+            let result = unsafe {
+                SendMessageTimeoutW(
+                    HWND(hwnd as Handle), message, WPARAM(0), LPARAM(0), SMTO_BLOCK, 300, None,
+                )
+            };
+            eprintln!("owner message {message:#x} elapsed {:?}", start.elapsed());
+            assert_ne!(result.0, 0);
+        }
+        assert_eq!(owner().unwrap() as usize, hwnd);
     })
+    .join()
+    .unwrap();
 }
 impl Clipboard {
     fn open() -> Result<Self, String> {
         let owner = owner()?;
-        for attempt in 0..3 { if unsafe { OpenClipboard(owner) } != 0 { return Ok(Self); }
-            if attempt < 2 { std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        for attempt in 0..10 {
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return Ok(Self);
+            }
+            if attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
         Err("clipboard unavailable".into())
     }
 }
@@ -58,16 +124,61 @@ unsafe fn same(format: u32, expected: &[u8]) -> bool {
     GlobalUnlock(handle); matches
 }
 fn write(format_id: u32, bytes: Vec<u8>, expected: Option<u64>) -> Result<Receipt, String> {
-    let _clipboard = Clipboard::open()?;
+    let (token, marker_id) = {
+        let _clipboard = Clipboard::open()?;
+        unsafe {
+            if expected.is_some_and(|r| r != GetClipboardSequenceNumber() as u64) {
+                return Err("clipboard ownership changed".into());
+            }
+            let token = marker(&format_id.to_string(), &bytes);
+            let marker_id = format(MARKER);
+            if marker_id == 0 {
+                return Err("clipboard marker unavailable".into());
+            }
+            if EmptyClipboard() == 0 {
+                return Err("clipboard clear failed".into());
+            }
+            put(format_id, &bytes)?;
+            let token_bytes = token.bytes().chain(Some(0)).collect::<Vec<_>>();
+            put(marker_id, &token_bytes)?;
+            (token, marker_id)
+        }
+    };
+    // CloseClipboard() has now run, allowing Windows to synthesize CF_LOCALE / CF_TEXT /
+    // CF_OEMTEXT (or CF_DIB / CF_BITMAP) and finalize GetClipboardSequenceNumber().
+    // Re-open read-only (no writes, so closing does not bump the sequence number) to verify
+    // our marker + payload digest and record the post-synthesis sequence number.
+    let expected_digest = digest(&bytes);
+    let _verify = Clipboard::open()?;
     unsafe {
-        if expected.is_some_and(|r| r != GetClipboardSequenceNumber() as u64) { return Err("clipboard ownership changed".into()); }
-        let token = marker(&format_id.to_string(), &bytes);
-        let marker = format(MARKER); if marker == 0 { return Err("clipboard marker unavailable".into()); }
-        if EmptyClipboard() == 0 { return Err("clipboard clear failed".into()); }
-        put(format_id, &bytes)?;
-        let token_bytes = token.bytes().chain(Some(0)).collect::<Vec<_>>();
-        put(marker, &token_bytes)?;
-        Ok(Receipt { revision: GetClipboardSequenceNumber() as u64, token, format: format_id.to_string(), digest: digest(&bytes), size: bytes.len() })
+        let revision = GetClipboardSequenceNumber() as u64;
+        if !same(marker_id, token.as_bytes()) {
+            return Err("clipboard ownership changed".into());
+        }
+        let memory = GetClipboardData(format_id);
+        if memory.is_null() {
+            return Err("clipboard write was not retained".into());
+        }
+        let size = GlobalSize(memory);
+        if size < bytes.len() {
+            return Err("clipboard write was not retained".into());
+        }
+        let data = GlobalLock(memory);
+        if data.is_null() {
+            return Err("clipboard lock failed".into());
+        }
+        let matches = digest(std::slice::from_raw_parts(data, bytes.len())) == expected_digest;
+        GlobalUnlock(memory);
+        if !matches {
+            return Err("clipboard ownership changed".into());
+        }
+        Ok(Receipt {
+            revision,
+            token,
+            format: format_id.to_string(),
+            digest: expected_digest,
+            size: bytes.len(),
+        })
     }
 }
 pub(super) fn write_text(text: &str, expected: Option<u64>) -> Result<Receipt, String> {
