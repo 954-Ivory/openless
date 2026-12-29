@@ -180,6 +180,8 @@ mod tests {
             })
             .await;
 
-        assert!(matches!(result, Err(WindowsImeSessionError::Ipc(_))));
+        let error = result.expect_err("a missing TSF target cannot receive text");
+        assert!(matches!(error, WindowsImeSessionError::TargetUnavailable(_)));
+        assert!(!error.is_outcome_unknown());
     }
 }

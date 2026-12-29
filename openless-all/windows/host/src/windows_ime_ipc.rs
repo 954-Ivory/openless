@@ -294,6 +294,47 @@ impl Default for WindowsImeIpcServer {
     }
 }
 
+// This runs on the blocking IPC worker after the target has replied. Only
+// operation, outcome and elapsed time may reach the bounded diagnostic file.
+fn record_ime_result(
+    op: ImeSubmitOp,
+    prime: bool,
+    result: &WindowsImeIpcResult<ImeSubmitStatus>,
+    elapsed: Duration,
+) {
+    use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
+    let stage = if prime { "prime" } else { op.label() };
+    let outcome = match result {
+        Ok(ImeSubmitStatus::Committed) => "ok",
+        Ok(ImeSubmitStatus::NotDispatched) => "not-dispatched",
+        Ok(ImeSubmitStatus::CompositionConflict) => "conflict",
+        Ok(ImeSubmitStatus::CompositionRecoveryRequired) => "recovery-required",
+        Ok(ImeSubmitStatus::Rejected) => "rejected",
+        Ok(ImeSubmitStatus::Failed) => "failed",
+        Err(WindowsImeIpcError::OutcomeUnknown(_)) => "unconfirmed",
+        Err(WindowsImeIpcError::NoReadyClient) => "no-client",
+        Err(WindowsImeIpcError::Timeout) => "timeout",
+        Err(WindowsImeIpcError::Protocol(_)) => "protocol-error",
+        Err(_) => "unavailable",
+    };
+    let Ok(dir) = crate::persistence::data_dir() else { return };
+    let path = dir.join("tsf-state.log");
+    let rotate = path.metadata().is_ok_and(|m| m.len() >= 128 * 1024);
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!rotate)
+        .truncate(rotate)
+        .open(path)
+    {
+        let now = chrono::Utc::now().to_rfc3339();
+        let _ = writeln!(file, "{now} {stage} {outcome} ms={}", elapsed.as_millis());
+    }
+}
+
 async fn submit_text_to_platform(
     request: ImeSubmitRequest,
 ) -> WindowsImeIpcResult<ImeSubmitStatus> {
@@ -304,7 +345,11 @@ async fn submit_text_to_platform(
     let result = tokio::task::spawn_blocking(move || {
         let _worker_scope = operation.scope();
         operation.mark(Event::Entered);
+        let op = request.op;
+        let prime = op == ImeSubmitOp::Update && request.text.is_empty();
+        let started = std::time::Instant::now();
         let result = windows_message::submit_text_to_window(request, operation);
+        record_ime_result(op, prime, &result, started.elapsed());
         operation.record(Event::Returned, match &result {
             Ok(_) => Outcome::Returned,
             Err(error) if error.is_outcome_unknown() => Outcome::Unknown,

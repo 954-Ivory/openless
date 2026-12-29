@@ -67,6 +67,7 @@ void OpenLessCompositionState::Reset() {
   terminated_text_captured = false;
   original_text.clear();
   last_preview.clear();
+  yield_requested = false;
   original_text_captured = false;
   owner_token = 0;
   owner_process_id = 0;
@@ -132,12 +133,23 @@ STDMETHODIMP_(ULONG) OpenLessEditSession::Release() {
 
 STDMETHODIMP OpenLessEditSession::DoEditSession(TfEditCookie edit_cookie) {
   HRESULT hr = S_OK;
+  bool interrupted = false;
   if (async_state_) {
     async_state_->started = true;
   }
   if (async_state_ && async_state_->cancelled) {
     hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
-  } else {
+  } else if (op_ != OpenLessEditOp::kCommit && composition_ && composition_->started) {
+    hr = CheckPreview(edit_cookie);
+    if (hr == S_FALSE || (FAILED(hr) && op_ == OpenLessEditOp::kCancel)) {
+      interrupted = true;
+      hr = YieldPreview(edit_cookie);
+      if (hr == S_OK && op_ != OpenLessEditOp::kCancel) {
+        hr = kStatusCompositionConflict;
+      }
+    }
+  }
+  if (hr == S_OK && !interrupted) {
     switch (op_) {
     case OpenLessEditOp::kCommit:
       hr = async_state_ && async_state_->multiline
@@ -225,6 +237,9 @@ HRESULT OpenLessEditSession::UpdateComposition(TfEditCookie edit_cookie) {
   if (composition_->terminated) {
     return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
   }
+  if (composition_->composition && composition_->last_preview == text_) {
+    return S_OK;
+  }
 
   if (composition_->composition == nullptr) {
     if (context_ == nullptr || composition_sink_ == nullptr) {
@@ -252,6 +267,7 @@ HRESULT OpenLessEditSession::UpdateComposition(TfEditCookie edit_cookie) {
       return hr;
     }
     composition_->original_text = std::move(original_text);
+    composition_->last_preview = composition_->original_text;
     composition_->original_text_captured = false;
 
     ITfComposition *composition = nullptr;
@@ -340,14 +356,21 @@ HRESULT OpenLessEditSession::CancelComposition(TfEditCookie edit_cookie) {
     }
   }
 
+  Microsoft::WRL::ComPtr<ITfComposition> live = composition_->composition;
   hr = range->SetText(edit_cookie, 0, composition_->original_text.c_str(),
                       static_cast<LONG>(composition_->original_text.size()));
+  if (FAILED(hr) && op_ == OpenLessEditOp::kCancel) {
+    range->Release();
+    return YieldPreview(edit_cookie);
+  }
   if (SUCCEEDED(hr)) {
     (void)ClearOpenLessInputDisplayAttribute(edit_cookie, context_, range);
   }
   bool composition_ended = !active;
   if (SUCCEEDED(hr) && active) {
-    hr = composition_->composition->EndComposition(edit_cookie);
+    if (live && composition_->composition == live.Get()) {
+      hr = live->EndComposition(edit_cookie);
+    }
     composition_ended = SUCCEEDED(hr);
   }
   HRESULT selection_hr = S_OK;
@@ -402,6 +425,70 @@ bool SelectionMatches(ITfContext *context, TfEditCookie cookie, LONG position,
          SUCCEEDED(ReadOpenLessRangeText(cookie, range.Get(), &actual)) && actual == expected;
 }
 } // namespace
+
+HRESULT OpenLessEditSession::CheckPreview(TfEditCookie cookie) {
+  // S_FALSE means the host changed the draft or moved the selection.
+  if (composition_->yield_requested) {
+    return S_FALSE;
+  }
+  ComPtr<ITfRange> range;
+  if (composition_->composition) {
+    const HRESULT hr = composition_->composition->GetRange(&range);
+    if (FAILED(hr)) {
+      return hr;
+    }
+  } else if (composition_->terminated) {
+    range = composition_->terminated_range;
+    if (!composition_->terminated_text_captured ||
+        composition_->terminated_text != composition_->last_preview) {
+      return S_FALSE;
+    }
+  }
+
+  if (!range) {
+    return E_FAIL;
+  }
+  std::wstring visible;
+  const HRESULT hr = ReadOpenLessRangeText(cookie, range.Get(), &visible);
+  if (FAILED(hr)) {
+    return hr;
+  }
+  if (visible != composition_->last_preview) {
+    return S_FALSE;
+  }
+  LONG start = 0, length = 0;
+  TF_SELECTION selection{};
+  ULONG fetched = 0;
+  HRESULT selected = context_->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
+  ComPtr<ITfRange> caret;
+  caret.Attach(selection.range);
+  LONG position = 0, selected_length = 0;
+  if (selected == S_OK && fetched == 1 && GetExtent(caret.Get(), &position, &selected_length) &&
+      GetExtent(range.Get(), &start, &length) && length <= LONG_MAX - start &&
+      (position != start + length || selected_length != 0)) {
+    return S_FALSE;
+  }
+  return S_OK;
+}
+
+// Do not let a failed restore hold the editor indefinitely. Keep ownership
+// until the host acknowledges EndComposition, so cancellation can retry.
+HRESULT OpenLessEditSession::YieldPreview(TfEditCookie cookie) {
+  composition_->yield_requested = true;
+  ComPtr<ITfComposition> live = composition_->composition;
+  if (live) {
+    ComPtr<ITfRange> range;
+    if (SUCCEEDED(live->GetRange(&range)) && range) {
+      (void)ClearOpenLessInputDisplayAttribute(cookie, context_, range.Get());
+    }
+    const HRESULT hr = live->EndComposition(cookie);
+    if (FAILED(hr) && composition_->composition == live.Get()) {
+      return hr;
+    }
+  }
+  composition_->Reset();
+  return S_OK;
+}
 
 HRESULT OpenLessEditSession::PrepareMultiline(TfEditCookie cookie,
                                               OpenLessMultilineFinish &finish) {
@@ -492,10 +579,13 @@ HRESULT OpenLessEditSession::FinishComposition(TfEditCookie edit_cookie) {
   if (FAILED(hr)) {
     return hr;
   }
-  hr = range->SetText(edit_cookie, 0, text_.c_str(), static_cast<LONG>(text_.size()));
-  if (SUCCEEDED(hr)) {
+  ComPtr<ITfComposition> live = composition_->composition;
+  if (text_ != composition_->last_preview) {
+    hr = range->SetText(edit_cookie, 0, text_.c_str(), static_cast<LONG>(text_.size()));
+  }
+  if (SUCCEEDED(hr) && live && composition_->composition == live.Get()) {
     (void)ClearOpenLessInputDisplayAttribute(edit_cookie, context_, range);
-    hr = composition_->composition->EndComposition(edit_cookie);
+    hr = live->EndComposition(edit_cookie);
   }
   if (SUCCEEDED(hr)) {
     if (SUCCEEDED(range->Collapse(edit_cookie, TF_ANCHOR_END))) {

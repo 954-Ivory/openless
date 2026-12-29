@@ -41,6 +41,7 @@ struct OpenLessCompositionState {
   bool terminated_text_captured = false;
   std::wstring original_text;
   std::wstring last_preview;
+  bool yield_requested = false;
   bool original_text_captured = false;
   uint32_t owner_token = 0;
   uint32_t owner_process_id = 0;
@@ -72,6 +73,8 @@ public:
   STDMETHODIMP DoEditSession(TfEditCookie edit_cookie) override;
 
 private:
+  HRESULT CheckPreview(TfEditCookie edit_cookie);
+  HRESULT YieldPreview(TfEditCookie edit_cookie);
   HRESULT InsertText(TfEditCookie edit_cookie);
   HRESULT UpdateComposition(TfEditCookie edit_cookie);
   HRESULT FinishComposition(TfEditCookie edit_cookie);
