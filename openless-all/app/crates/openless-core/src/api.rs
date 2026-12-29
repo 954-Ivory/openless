@@ -12304,6 +12304,10 @@ impl OpenLessBackend {
         snapshot.message = Some(
             if error.message == "transcription provider returned an empty transcript" {
                 "empty_transcript".to_string()
+            } else if error.code == BackendErrorCode::InvalidArgument
+                && error.message == crate::dictation_engine::NO_VALID_AUDIO
+            {
+                "未收到有效音频，请检查麦克风".to_string()
             } else if error.code == BackendErrorCode::InvalidState && error.is_target_unavailable()
             {
                 "input_target_changed".to_string()

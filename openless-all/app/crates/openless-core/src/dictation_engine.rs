@@ -29,6 +29,7 @@ const BUFFERED_TRANSCRIPTION_STOP_THRESHOLD_BYTES: usize =
     MAX_BUFFERED_TRANSCRIPTION_PCM_BYTES - BUFFERED_TRANSCRIPTION_STOP_HEADROOM_BYTES;
 const BUFFERED_TRANSCRIPTION_FORWARD_CHUNK_BYTES: usize = 64 * 1024;
 const MIN_VALID_PCM_BYTES: u64 = 3_200;
+pub(crate) const NO_VALID_AUDIO: &str = "未收到有效音频，请检查麦克风输入设备后重试";
 const STABLE_SPILL_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 
 #[cfg(test)]
@@ -3113,7 +3114,7 @@ impl TranscriptionSession for BufferedTranscriptionSession {
             return Box::pin(async {
                 Err(BackendError::new(
                     BackendErrorCode::InvalidArgument,
-                    "未收到有效音频，请检查麦克风输入设备后重试",
+                    NO_VALID_AUDIO,
                 ))
             });
         }
