@@ -1536,7 +1536,9 @@ fn get_keyring_password_native(account: &str) -> Result<Option<String>> {
             match keyring_entry_for(account)?.get_password() {
                 Ok(value) => return Ok(Some(value)),
                 Err(keyring::Error::NoEntry)
-                    if account == KEYRING_CREDENTIALS_ACCOUNT && attempt == 0 =>
+                    if attempt == 0
+                        && (account == KEYRING_CREDENTIALS_ACCOUNT
+                            || account.starts_with(KEYRING_CREDENTIALS_CHUNK_PREFIX)) =>
                 {
                     // A transient miss here would otherwise cache the legacy
                     // (possibly ASR-only) directory for the entire process.
@@ -2049,9 +2051,21 @@ static VAULT_LOAD_TRACED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(windows)]
 fn directory_advanced(cached: &CredsRoot, stored: &CredsRoot) -> bool {
-    stored.metadata_revision > cached.metadata_revision
-        || stored.providers.llm.keys().any(|id| !cached.providers.llm.contains_key(id))
+    if stored.metadata_revision != cached.metadata_revision {
+        return stored.metadata_revision > cached.metadata_revision;
+    }
+    stored.providers.llm.keys().any(|id| !cached.providers.llm.contains_key(id))
         || stored.providers.asr.keys().any(|id| !cached.providers.asr.contains_key(id))
+}
+
+#[cfg(windows)]
+fn check_channel_write_base(revision: u64, checkpoint: Option<ChannelCheckpoint>) -> Result<()> {
+    // An ASR-only fallback is usable for dictation, but publishing an edit
+    // based on it would also replace the index needed to recover the LLM.
+    if checkpoint.is_some_and(|saved| saved.revision > revision) {
+        return Err(VaultCommitFailure::Unchanged.into());
+    }
+    Ok(())
 }
 
 // Called under credentials_lock. Compare the persisted directory to the base
@@ -2086,6 +2100,14 @@ fn save_credentials(root: &CredsRoot) -> Result<()> {
         .as_ref()
         .map(|cached| cached.metadata_revision)
         .unwrap_or(0);
+    #[cfg(windows)]
+    if let Some(path) = ChannelCheckpoint::path() {
+        let checkpoint = ChannelCheckpoint::read(&path);
+        if let Err(error) = check_channel_write_base(current_revision, checkpoint) {
+            trace_channels("stale-write-blocked", Some(root));
+            return Err(error);
+        }
+    }
     if cleaned.metadata_revision <= current_revision {
         cleaned.metadata_revision = current_revision.saturating_add(1);
     }
@@ -3168,15 +3190,14 @@ impl CredentialsVault {
 
     pub fn load_metadata() -> Result<openless_core::CredentialMetadata> {
         let _guard = credentials_lock().lock();
+        let root = load_credentials_for_update()?;
         #[cfg(windows)]
-        {
-            let missing_llm = credentials_cache().lock().as_ref()
-                .is_some_and(|root| root.providers.llm.is_empty());
-            if missing_llm {
-                refresh_windows_directory()?;
-            }
-        }
-        let metadata = credential_metadata(&load_credentials_for_update()?);
+        let root = if root.providers.llm.is_empty() && refresh_windows_directory()? {
+            load_credentials_for_update()?
+        } else {
+            root
+        };
+        let metadata = credential_metadata(&root);
 
         #[cfg(target_os = "macos")]
         let metadata = metadata.retired_asr_view(crate::build_identity::RETIRED_ASR_PROVIDERS);
@@ -5105,6 +5126,29 @@ mod encrypted_sync_tests {
             old.metadata_revision = revision;
             assert!(checkpoint.recover(&old, |_| panic!("unexpected older read")).unwrap().is_none());
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn channel_checkpoint_blocks_stale_edits_until_recovery() {
+        let checkpoint = || Some(ChannelCheckpoint {
+            revision: 25,
+            generation: uuid::Uuid::new_v4(),
+            chunks: 1,
+        });
+        for revision in [3, 24] {
+            let error = check_channel_write_base(revision, checkpoint()).unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(VaultCommitFailure::Unchanged)));
+        }
+        check_channel_write_base(25, checkpoint()).unwrap();
+        check_channel_write_base(26, checkpoint()).unwrap();
+        check_channel_write_base(0, None).unwrap();
+
+        let mut cached = CredsRoot::default();
+        cached.metadata_revision = 25;
+        let mut stale = root_with_secret("synthetic");
+        stale.metadata_revision = 3;
+        assert!(!directory_advanced(&cached, &stale));
     }
 
     #[test]

@@ -348,7 +348,17 @@ impl Workspace {
                 }
                 result
             },
-            move |s, result, cx| s.accept_editor(epoch, result, cx),
+            move |s, result, cx| {
+                // Creating a draft can fail after the vault has discovered
+                // a newer directory. Reload it without creating another draft.
+                if result.is_err() && s.settings.services.generation == epoch {
+                    s.settings.services.opening = false;
+                    s.toast(s.t("common.operationFailed"), true, cx);
+                    s.refresh_channels(cx);
+                    return;
+                }
+                s.accept_editor(epoch, result, cx)
+            },
         );
         cx.notify();
     }
