@@ -11920,7 +11920,13 @@ impl OpenLessBackend {
         );
         let (mut assigned_ids, input_scene_prefix) = input_app
             .as_ref()
-            .map(|app| self.app_styles.selection(app, input_location.as_deref()))
+            .map(|app| {
+                self.app_styles.selection(
+                    app,
+                    input_location.as_deref(),
+                    &preferences.active_style_pack_id,
+                )
+            })
             .unwrap_or_else(|| {
                 (
                     Vec::new(),

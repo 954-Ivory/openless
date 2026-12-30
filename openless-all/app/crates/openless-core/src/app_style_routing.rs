@@ -248,6 +248,7 @@ impl AppStyleStore {
         &self,
         app: &InputApp,
         location: Option<&str>,
+        active_style: &str,
     ) -> (Vec<String>, String) {
         let state = self.state.lock().unwrap();
         let Ok(state) = state.as_ref() else {
@@ -266,6 +267,12 @@ impl AppStyleStore {
                 .cloned(),
             category
                 .as_ref()
+                // Raw dictation must not silently activate a built-in category
+                // polisher. Explicit per-app and category choices still win.
+                .filter(|id| {
+                    active_style != crate::style_packs::BUILTIN_STYLE_PACK_RAW_ID
+                        || state.categories.contains_key(*id)
+                })
                 .and_then(|category| state.category_style_pack(category)),
         ]
         .into_iter()
@@ -285,7 +292,7 @@ impl AppStyleStore {
 
     #[cfg(test)]
     fn candidates(&self, app: &InputApp) -> Vec<String> {
-        self.selection(app, None).0
+        self.selection(app, None, "builtin.structured").0
     }
 
     pub(crate) fn observe(&self, app: &InputApp) -> Result<(), BackendError> {
@@ -556,7 +563,7 @@ mod tests {
         let store = AppStyleStore::in_memory();
         for bundle in ["com.todesktop.230313mzl4w4u92", "com.stablyai.orca"] {
             let app = InputApp::macos(bundle, Some("untrusted display name")).unwrap();
-            let (assigned, prefix) = store.selection(&app, None);
+            let (assigned, prefix) = store.selection(&app, None, "builtin.structured");
             assert!(assigned.is_empty());
             assert!(prefix.contains("本次输入将交给编程 Agent"));
             assert!(prefix.contains("应用：untrusted display name"));
@@ -564,7 +571,7 @@ mod tests {
         }
         let unknown = InputApp::macos("example.unknown", Some("Cursor")).unwrap();
         assert!(!store
-            .selection(&unknown, None)
+            .selection(&unknown, None, "builtin.structured")
             .1
             .contains("本次输入将交给编程 Agent"));
     }
@@ -582,7 +589,7 @@ mod tests {
                 id: "macos:com.microsoft.VSCode".into(),
                 name: name.into(),
             };
-            let (assigned, prefix) = store.selection(&app, None);
+            let (assigned, prefix) = store.selection(&app, None, "builtin.structured");
             assert!(assigned.is_empty());
             assert_eq!(prefix.contains(&format!("应用：{}", name.trim())), has_name);
             assert!(prefix.contains("分类：编程"));
@@ -660,6 +667,7 @@ mod tests {
         let reopened = AppStyleStore::open(&dir, None);
         assert_eq!(reopened.snapshot().unwrap().apps[0].category, None);
         assert_eq!(reopened.candidates(&editor), ["specific-style"]);
+        drop(reopened);
         crate::fs_ops::remove_dir_all(dir).unwrap();
     }
 
@@ -767,6 +775,7 @@ mod tests {
         );
         reopened.set(override_with(&chat, None)).unwrap();
         assert!(reopened.snapshot().unwrap().apps.is_empty());
+        drop(reopened);
         crate::fs_ops::remove_dir_all(dir).unwrap();
     }
 
@@ -784,6 +793,9 @@ mod tests {
         .unwrap();
         let store = AppStyleStore::open(&dir, None);
         let snapshot = store.snapshot().unwrap();
+        let editor = InputApp::macos("com.microsoft.VSCode", Some("VS Code")).unwrap();
+        assert_eq!(store.candidates(&editor), [crate::style_packs::BUILTIN_INTENT_ID]);
+        assert!(store.selection(&editor, None, "builtin.raw").0.is_empty());
         assert_eq!(
             snapshot.categories["coding"],
             crate::style_packs::BUILTIN_INTENT_ID
@@ -825,12 +837,17 @@ mod tests {
 
         let reopened = AppStyleStore::open(&dir, None);
         let restored = reopened.snapshot().unwrap();
+        assert_eq!(
+            reopened.selection(&editor, None, "builtin.raw").0,
+            ["builtin.structured"]
+        );
         assert_eq!(restored.categories["coding"], "builtin.structured");
         assert!(!restored.categories.contains_key("browser"));
         assert_eq!(
             restored.categories["chat"],
             crate::style_packs::BUILTIN_STYLE_PACK_LIGHT_ID
         );
+        drop(reopened);
         crate::fs_ops::remove_dir_all(dir).unwrap();
     }
 }
